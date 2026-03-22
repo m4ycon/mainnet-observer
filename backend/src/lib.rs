@@ -1,4 +1,5 @@
 pub mod db;
+mod eta;
 mod gen_csv;
 mod rest;
 mod schema;
@@ -6,6 +7,7 @@ mod stats;
 
 use clap::Parser;
 use diesel::SqliteConnection;
+use eta::{estimate_remaining_time_ema50, format_duration};
 use log::{debug, error, info, warn};
 use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::ParallelIterator;
@@ -13,6 +15,7 @@ use stats::Stats;
 use std::collections::BTreeSet;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use std::{error, fmt, io, thread};
 
 const DATABASE_BATCH_SIZE: usize = 100;
@@ -279,6 +282,8 @@ pub fn collect_statistics(
         db::performance_tune(&mut conn)?;
         let mut stat_buffer = Vec::with_capacity(DATABASE_BATCH_SIZE);
         let mut written = 0;
+        let mut ema_seconds_per_block = None;
+        let mut batch_start = Instant::now();
 
         loop {
             let stat_recv_result = stat_receiver.recv();
@@ -298,15 +303,29 @@ pub fn collect_statistics(
 
             stat_buffer.push(stat);
             if stat_buffer.len() >= DATABASE_BATCH_SIZE {
+                let batch_size = stat_buffer.len();
                 db::insert_stats(&mut conn, &stat_buffer)?;
-                written += stat_buffer.len();
+                written += batch_size;
+                let (next_ema, eta) = estimate_remaining_time_ema50(
+                    ema_seconds_per_block,
+                    batch_size,
+                    batch_start.elapsed(),
+                    blocks_to_fetch,
+                    written,
+                );
+                ema_seconds_per_block = next_ema;
+                let eta_text = eta
+                    .map(format_duration)
+                    .unwrap_or_else(|| "unknown".to_string());
                 info!(
-                    "written {} out of {} block stats to database ({:0.2}%)",
+                    "written {} out of {} block stats to database ({:0.2}%, ETA: {})",
                     written,
                     blocks_to_fetch,
                     (written as f32 / blocks_to_fetch as f32) * 100.0,
+                    eta_text,
                 );
                 stat_buffer.clear();
+                batch_start = Instant::now();
             }
         }
 
